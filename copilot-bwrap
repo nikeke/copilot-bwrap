@@ -86,6 +86,152 @@ Examples:
 EOF
 }
 
+settings_last_logged_in_account() {
+  python3 - "$HOST_HOME/.copilot/config.json" "$HOST_HOME/.copilot/settings.json" <<'PY'
+import json
+import pathlib
+import sys
+
+def load_jsonc(path):
+    lines = []
+    for line in path.read_text().splitlines():
+        if line.lstrip().startswith("//"):
+            continue
+        lines.append(line)
+    return json.loads("\n".join(lines))
+
+for raw_path in sys.argv[1:]:
+    path = pathlib.Path(raw_path)
+    if not path.is_file():
+        continue
+
+    data = load_jsonc(path)
+    user = data.get("lastLoggedInUser")
+    if not isinstance(user, dict):
+        users = data.get("loggedInUsers")
+        if isinstance(users, list) and users:
+            user = users[0]
+
+    if not isinstance(user, dict):
+        continue
+
+    host = user.get("host")
+    login = user.get("login")
+    if host and login:
+        print(f"{host}:{login}")
+        raise SystemExit(0)
+
+raise SystemExit(1)
+PY
+}
+
+lookup_host_keyring_token() {
+  local account token
+
+  command -v secret-tool >/dev/null 2>&1 || {
+    echo "copilot-bwrap: secret-tool is required for --host-keyring-token" >&2
+    return 1
+  }
+
+  account=$(settings_last_logged_in_account) || {
+    echo "copilot-bwrap: could not determine the Copilot keyring account from ~/.copilot/config.json or settings.json" >&2
+    return 1
+  }
+
+  token=$(secret-tool lookup service copilot-cli account "$account") || {
+    echo "copilot-bwrap: no Copilot token found in the host keyring for $account" >&2
+    return 1
+  }
+
+  [[ -n $token ]] || {
+    echo "copilot-bwrap: the host keyring returned an empty Copilot token for $account" >&2
+    return 1
+  }
+
+  printf '%s' "$token"
+}
+
+ensure_secret_env_var() {
+  local i arg vars
+
+  for ((i = 0; i < ${#CLI_ARGS[@]}; i++)); do
+    arg=${CLI_ARGS[i]}
+    case "$arg" in
+      --secret-env-vars=*)
+        vars=${arg#--secret-env-vars=}
+        case ",$vars," in
+          *,COPILOT_GITHUB_TOKEN,*)
+            return 0
+            ;;
+        esac
+        CLI_ARGS[i]="--secret-env-vars=$vars,COPILOT_GITHUB_TOKEN"
+        return 0
+        ;;
+      --secret-env-vars)
+        if (( i + 1 < ${#CLI_ARGS[@]} )) && [[ ${CLI_ARGS[i + 1]} != --* ]]; then
+          vars=${CLI_ARGS[i + 1]}
+          case ",$vars," in
+            *,COPILOT_GITHUB_TOKEN,*)
+              return 0
+              ;;
+          esac
+          CLI_ARGS[i + 1]="$vars,COPILOT_GITHUB_TOKEN"
+          return 0
+        fi
+        CLI_ARGS=("${CLI_ARGS[@]:0:i+1}" "COPILOT_GITHUB_TOKEN" "${CLI_ARGS[@]:i+1}")
+        return 0
+        ;;
+    esac
+  done
+
+  CLI_ARGS=(--secret-env-vars=COPILOT_GITHUB_TOKEN "${CLI_ARGS[@]}")
+}
+
+prepare_copilot() {
+  local name
+
+  if (( USE_HOST_KEYRING_TOKEN )) && [[ -z ${COPILOT_GITHUB_TOKEN-}${GH_TOKEN-}${GITHUB_TOKEN-} ]]; then
+    COPILOT_GITHUB_TOKEN=$(lookup_host_keyring_token) || exit 1
+    export COPILOT_GITHUB_TOKEN
+    ensure_secret_env_var
+  fi
+
+  if (( USE_HOST_CLI_HOME )) && [[ -d $HOST_CLI_HOME ]]; then
+    add_rw_bind "$HOST_CLI_HOME"
+  fi
+  add_ro_bind "$CLI_BIN"
+
+  for name in COPILOT_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN; do
+    if [[ -n ${!name-} ]]; then
+      CLI_ENV_ARGS+=(--setenv "$name" "${!name}")
+    fi
+  done
+}
+
+prepare_codex() {
+  local release
+
+  # The native standalone installer puts support binaries and resources next
+  # to the resolved executable. Mount just that release, even in private mode.
+  local sandbox_bin=/tmp/codex-bwrap/bin/codex
+  CLI_BIN=$(realpath -e -- "$CLI_BIN")
+  release=$(dirname "$(dirname "$CLI_BIN")")
+  if [[ $CLI_BIN == "$release/bin/codex" && -f $release/codex-package.json ]]; then
+    CLI_MOUNT_ARGS=(--ro-bind "$release" /tmp/codex-bwrap)
+  else
+    CLI_MOUNT_ARGS=(--ro-bind "$CLI_BIN" "$sandbox_bin")
+  fi
+  CLI_BIN=$sandbox_bin
+  if (( USE_HOST_CLI_HOME )) && [[ -d $HOST_CLI_HOME ]]; then
+    CLI_MOUNT_ARGS+=(--bind "$HOST_CLI_HOME" "$SANDBOX_HOME/.codex")
+  fi
+  CLI_ENV_ARGS+=(--setenv CODEX_HOME "$SANDBOX_HOME/.codex")
+
+  # The outer wrapper disables nested user namespaces. Keep Codex's
+  # approval policy and let explicit CLI sandbox options override this.
+  CLI_ARGS=(-c 'sandbox_mode="danger-full-access"' "${CLI_ARGS[@]}")
+}
+
 HOST_HOME=${HOME:?}
 HOST_USER=${USER:-$(id -un)}
 HOST_UID=$(id -u)
@@ -112,6 +258,8 @@ declare -a TAILS_PERSISTENCE_MOUNTS=()
 declare -a TAILS_HIDDEN_ROOTS=()
 declare -a CLI_ARGS=()
 declare -a BWRAP_ARGS=()
+declare -a CLI_MOUNT_ARGS=()
+declare -a CLI_ENV_ARGS=()
 declare -a EXTRA_DIRS=()
 
 while (($#)); do
@@ -140,7 +288,7 @@ while (($#)); do
       shift
       ;;
     --host-keyring-token)
-      [[ $CLI == copilot ]] || { echo "$WRAPPER: --host-keyring-token is only supported by copilot-bwrap" >&2; exit 2; }
+      [[ $CLI == copilot ]] || { echo "$WRAPPER: --host-keyring-token is unavailable for this launcher" >&2; exit 2; }
       USE_HOST_KEYRING_TOKEN=1
       shift
       ;;
@@ -254,113 +402,6 @@ add_extra_dir() {
   EXTRA_DIRS+=("$path")
 }
 
-settings_last_logged_in_account() {
-  python3 - "$HOST_HOME/.copilot/config.json" "$HOST_HOME/.copilot/settings.json" <<'PY'
-import json
-import pathlib
-import sys
-
-def load_jsonc(path):
-    lines = []
-    for line in path.read_text().splitlines():
-        if line.lstrip().startswith("//"):
-            continue
-        lines.append(line)
-    return json.loads("\n".join(lines))
-
-for raw_path in sys.argv[1:]:
-    path = pathlib.Path(raw_path)
-    if not path.is_file():
-        continue
-
-    data = load_jsonc(path)
-    user = data.get("lastLoggedInUser")
-    if not isinstance(user, dict):
-        users = data.get("loggedInUsers")
-        if isinstance(users, list) and users:
-            user = users[0]
-
-    if not isinstance(user, dict):
-        continue
-
-    host = user.get("host")
-    login = user.get("login")
-    if host and login:
-        print(f"{host}:{login}")
-        raise SystemExit(0)
-
-raise SystemExit(1)
-PY
-}
-
-lookup_host_keyring_token() {
-  local account token
-
-  command -v secret-tool >/dev/null 2>&1 || {
-    echo "copilot-bwrap: secret-tool is required for --host-keyring-token" >&2
-    return 1
-  }
-
-  account=$(settings_last_logged_in_account) || {
-    echo "copilot-bwrap: could not determine the Copilot keyring account from ~/.copilot/config.json or settings.json" >&2
-    return 1
-  }
-
-  token=$(secret-tool lookup service copilot-cli account "$account") || {
-    echo "copilot-bwrap: no Copilot token found in the host keyring for $account" >&2
-    return 1
-  }
-
-  [[ -n $token ]] || {
-    echo "copilot-bwrap: the host keyring returned an empty Copilot token for $account" >&2
-    return 1
-  }
-
-  printf '%s' "$token"
-}
-
-ensure_secret_env_var() {
-  local i arg vars
-
-  for ((i = 0; i < ${#CLI_ARGS[@]}; i++)); do
-    arg=${CLI_ARGS[i]}
-    case "$arg" in
-      --secret-env-vars=*)
-        vars=${arg#--secret-env-vars=}
-        case ",$vars," in
-          *,COPILOT_GITHUB_TOKEN,*)
-            return 0
-            ;;
-        esac
-        CLI_ARGS[i]="--secret-env-vars=$vars,COPILOT_GITHUB_TOKEN"
-        return 0
-        ;;
-      --secret-env-vars)
-        if (( i + 1 < ${#CLI_ARGS[@]} )) && [[ ${CLI_ARGS[i + 1]} != --* ]]; then
-          vars=${CLI_ARGS[i + 1]}
-          case ",$vars," in
-            *,COPILOT_GITHUB_TOKEN,*)
-              return 0
-              ;;
-          esac
-          CLI_ARGS[i + 1]="$vars,COPILOT_GITHUB_TOKEN"
-          return 0
-        fi
-        CLI_ARGS=("${CLI_ARGS[@]:0:i+1}" "COPILOT_GITHUB_TOKEN" "${CLI_ARGS[@]:i+1}")
-        return 0
-        ;;
-    esac
-  done
-
-  CLI_ARGS=(--secret-env-vars=COPILOT_GITHUB_TOKEN "${CLI_ARGS[@]}")
-}
-
-if (( USE_HOST_KEYRING_TOKEN )) && [[ -z ${COPILOT_GITHUB_TOKEN-}${GH_TOKEN-}${GITHUB_TOKEN-} ]]; then
-  COPILOT_GITHUB_TOKEN=$(lookup_host_keyring_token) || exit 1
-  export COPILOT_GITHUB_TOKEN
-  ensure_secret_env_var
-fi
-
 configure_x11_access() {
   [[ -n ${DISPLAY-} ]] || {
     echo "$WRAPPER: --allow-x11 requires DISPLAY to be set on the host" >&2
@@ -376,7 +417,7 @@ configure_x11_access() {
 
   if [[ -n ${XAUTHORITY-} ]]; then
     if [[ $XAUTHORITY != /* ]]; then
-      echo "copilot-bwrap: XAUTHORITY must be an absolute path when using --allow-x11" >&2
+      echo "$WRAPPER: XAUTHORITY must be an absolute path when using --allow-x11" >&2
       exit 1
     fi
     add_ro_bind "$XAUTHORITY"
@@ -395,15 +436,6 @@ path_is_within() {
 
 paths_overlap() {
   path_is_within "$1" "$2" || path_is_within "$2" "$1"
-}
-
-path_is_hidden_by_default() {
-  local path=$1
-  path_is_within "$path" "$HOST_HOME" ||
-    path_is_within "$path" /live ||
-    path_is_within "$path" /run/user/$HOST_UID ||
-    path_is_within "$path" /mnt ||
-    path_is_within "$path" /media
 }
 
 path_is_under_hidden_path() {
@@ -584,23 +616,10 @@ elif ((BIND_PWD)); then
   printf '%s: refusing to auto-bind unsafe cwd %s; use --rw-bind/--ro-bind explicitly if intended\n' "$WRAPPER" "$HOST_PWD" >&2
 fi
 
-if [[ $CLI == copilot ]]; then
-  if (( USE_HOST_CLI_HOME )) && [[ -d $HOST_CLI_HOME ]]; then
-    add_rw_bind "$HOST_CLI_HOME"
-  fi
-  add_ro_bind "$CLI_BIN"
+if [[ $CLI == codex ]]; then
+  prepare_codex
 else
-  # The native standalone installer puts support binaries and resources next
-  # to the resolved executable. Mount just that release, even in private mode.
-  CLI_BIN=$(realpath -e -- "$CLI_BIN")
-  CODEX_RELEASE=$(dirname "$(dirname "$CLI_BIN")")
-  SANDBOX_CODEX_BIN=/tmp/codex-bwrap/bin/codex
-  if [[ $CLI_BIN == "$CODEX_RELEASE/bin/codex" && -f $CODEX_RELEASE/codex-package.json ]]; then
-    CODEX_INSTALL_BIND=(--ro-bind "$CODEX_RELEASE" /tmp/codex-bwrap)
-  else
-    CODEX_INSTALL_BIND=(--ro-bind "$CLI_BIN" "$SANDBOX_CODEX_BIN")
-  fi
-  CLI_BIN=$SANDBOX_CODEX_BIN
+  prepare_copilot
 fi
 
 add_ro_bind "$HOST_HOME/.proxychains/proxychains.conf"
@@ -639,14 +658,8 @@ BWRAP_ARGS+=(
   --dir "$SANDBOX_HOME"
   --bind "$HOST_SANDBOX_HOME" "$SANDBOX_HOME"
   --tmpfs /tmp
+  "${CLI_MOUNT_ARGS[@]}"
 )
-
-if [[ $CLI == codex ]]; then
-  BWRAP_ARGS+=("${CODEX_INSTALL_BIND[@]}")
-  if (( USE_HOST_CLI_HOME )) && [[ -d $HOST_CLI_HOME ]]; then
-    BWRAP_ARGS+=(--bind "$HOST_CLI_HOME" "$SANDBOX_HOME/.codex")
-  fi
-fi
 
 BWRAP_ARGS+=(--dir /tmp/runtime-"$HOST_UID" --chmod 700 /tmp/runtime-"$HOST_UID")
 
@@ -687,10 +700,6 @@ BWRAP_ARGS+=(
   --setenv TMPDIR /tmp
 )
 
-if [[ $CLI == codex ]]; then
-  BWRAP_ARGS+=(--setenv CODEX_HOME "$SANDBOX_HOME/.codex")
-fi
-
 for name in COLORTERM LD_PRELOAD \
    PROXYCHAINS_CONF_FILE PROXYCHAINS_QUIET_MODE TORSOCKS_CONF_FILE \
    http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy NO_PROXY no_proxy \
@@ -700,13 +709,7 @@ for name in COLORTERM LD_PRELOAD \
   fi
 done
 
-if [[ $CLI == copilot ]]; then
-  for name in COPILOT_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN; do
-    if [[ -n ${!name-} ]]; then
-      BWRAP_ARGS+=(--setenv "$name" "${!name}")
-    fi
-  done
-fi
+BWRAP_ARGS+=("${CLI_ENV_ARGS[@]}")
 
 if (( ALLOW_X11 )); then
   BWRAP_ARGS+=(--setenv DISPLAY "$DISPLAY")
@@ -720,12 +723,6 @@ if (( ! AUTO_BIND_PWD )) && ! path_is_explicitly_exposed "$HOST_PWD" &&
     { path_is_under_hidden_path "$HOST_PWD" ||
       path_is_within "$HOST_PWD" /tmp || path_is_within "$HOST_PWD" /var/tmp; }; then
   SANDBOX_CWD=/
-fi
-
-if [[ $CLI == codex ]]; then
-  # The outer wrapper disables nested user namespaces. Keep Codex's
-  # approval policy and let explicit CLI sandbox options override this.
-  CLI_ARGS=(-c 'sandbox_mode="danger-full-access"' "${CLI_ARGS[@]}")
 fi
 
 BWRAP_ARGS+=(--chdir "$SANDBOX_CWD" -- "$CLI_BIN")
