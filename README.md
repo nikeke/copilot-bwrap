@@ -1,19 +1,50 @@
-# copilot-bwrap
+# Copilot and Codex bubblewrap launchers
 
-`copilot-bwrap` runs GitHub Copilot CLI inside `bubblewrap` with network access intact while hiding broad host trees by default on Tails.
+`copilot-bwrap` runs GitHub Copilot CLI and `codex-bwrap` runs OpenAI Codex CLI. Both use the same Bubblewrap launcher on Tails, with network access and a persistent sandbox home.
 
-## What it does
+## Codex CLI
+
+Keep `codex-bwrap` and its symlink target `copilot-bwrap` together when installing from this checkout. The launcher locates `codex` on `PATH`. It mounts the resolved native executable read-only and includes the companion files when it detects a standalone release. If your `codex` command is a package-manager shim that relies on hidden files, set `CODEX_BIN` to the absolute path of the native executable.
+
+```bash
+./codex-bwrap --help
+./codex-bwrap -- --version
+./codex-bwrap --no-host-codex -- login --device-auth
+./codex-bwrap --ro-bind "$HOME/reference" -- exec "Summarize this repository"
+```
+
+The default sandbox home is backed by `~/.codex-bwrap/default/home`. When the host `CODEX_HOME` (normally `~/.codex`) exists, the launcher shares it read-write at `~/.codex` inside the sandbox. This includes file-based credentials, configuration, plugins and sessions. If the host directory is missing, an explicit `--hide` overlaps the state mount, or you use `--no-host-codex`, the launcher uses `<state-dir>/home/.codex`. Use `--no-host-codex` on subsequent runs to keep using that state if a host Codex directory is created later.
+
+To sign in without host desktop integration, use `login --device-auth` and complete the sign-in in your host browser. If your account supports API-key login, you can also pass the key over stdin with `printenv OPENAI_API_KEY | ./codex-bwrap --no-host-codex -- login --with-api-key`. Codex can use file-based credentials inside the sandbox. The host Secret Service and the Copilot-specific `--host-keyring-token` option are unavailable to Codex. [Codex authentication](https://learn.chatgpt.com/docs/auth)
+
+Codex accepts the common wrapper options in the table below, including the opt-in X11 and detach options. Place wrapper options first and use `--` to pass an ambiguous flag such as `--help` directly to Codex.
+
+### Command sandbox and approvals
+
+The launcher defaults to Codex's `sandbox_mode="danger-full-access"` **inside Bubblewrap**. Bubblewrap still enforces the host filesystem boundary and disables nested user namespaces, which Codex's Linux command sandbox normally needs. Codex keeps its configured approval policy. For a session with approvals disabled, like Copilot's `--allow-all`, run:
+
+```bash
+./codex-bwrap -- -c 'approval_policy="never"'
+```
+
+### Network on Tails
+
+The wrapper shares the host network and passes through the existing HTTP proxy variables and Tails preload settings. A statically linked Codex executable needs its own working network configuration because it cannot load the proxychains preload. If your setup uses a Tor-backed HTTP CONNECT proxy, pass its URL through `HTTPS_PROXY`. The launcher does not start a proxy or select a Tor port.
+
+## Copilot CLI
+
+### What it does
 
 - keeps the Tails proxy preload (`LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libproxychains.so.4`)
 - forces `HISTFILE=/dev/null` inside the sandbox to avoid a Copilot bug that destroys bash history.
 - hides `$HOME`, `/live`, `/run/user/<uid>`, `/mnt`, `/media`, `/run/nosymfollow`, and Tails persistence-backed mountpoints
 - hides the current Tails GDM persistence parent (`/var/lib/gdm3`) when its persistence mount is detected
-- auto-binds the current working directory only when it is not under a hidden path
+- auto-binds ordinary project directories and skips automatic binds that would undo an explicit `--hide` or re-expose a broad hidden host tree
 - binds the host `~/.copilot` by default unless you pass `--no-host-copilot`
 - kills the sandbox when the wrapper exits unless you pass `--allow-detach`
 - keeps X11 desktop integration off unless you explicitly pass `--allow-x11`
 
-## Usage
+### Usage
 
 ```bash
 ./copilot-bwrap
@@ -35,11 +66,12 @@ Wrapper options must come before `--`. Everything after `--` is passed to `copil
 | `--rw-bind PATH` | Re-expose a host path read-write at the same absolute path. |
 | `--ro-bind PATH` | Re-expose a host path read-only at the same absolute path. |
 | `--hide PATH` | Hide an additional host path behind an empty tmpfs. |
-| `--allow-x11` | Re-expose the host X11 socket and Xauthority so sandboxed Copilot can use X11-dependent features such as `/copy`. |
+| `--allow-x11` | Re-expose the host X11 socket and Xauthority for X11-dependent CLI features. |
 | `--allow-detach` | Omit `bwrap --die-with-parent` so sandboxed background children may survive after the launcher exits. |
 | `--host-keyring-token` | Read the Copilot token from the host Secret Service and pass it in as `COPILOT_GITHUB_TOKEN`. |
 | `--state-dir PATH` | Use `PATH` as the host-backed sandbox home store. |
 | `--no-host-copilot` | Do not bind the host `~/.copilot`; use a sandbox-private `~/.copilot` under `--state-dir` instead. |
+| `--no-host-codex` | Use sandbox-private Codex state under `--state-dir`. |
 | `--no-bind-pwd` | Do not auto-bind the current working directory. |
 
 ## What `--state-dir` persists

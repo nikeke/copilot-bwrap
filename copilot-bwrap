@@ -1,7 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+CLI=copilot
+if [[ ${0##*/} == codex-bwrap ]]; then
+  CLI=codex
+fi
+WRAPPER=$CLI-bwrap
+
 usage() {
+  if [[ $CLI == codex ]]; then
+    cat <<'EOF'
+Usage:
+  codex-bwrap [wrapper-options] [--] [codex-args...]
+
+Wrapper options:
+  --rw-bind PATH    Re-expose a host path read-write at the same absolute path.
+  --ro-bind PATH    Re-expose a host path read-only at the same absolute path.
+  --hide PATH       Hide an additional directory tree with an empty tmpfs.
+  --allow-x11       Expose the host X11 socket and auth. Off by default.
+  --allow-detach    Omit bwrap --die-with-parent. Off by default.
+  --state-dir PATH  Use PATH as the persistent host backing store for sandbox $HOME.
+  --no-host-codex   Use private Codex state instead of the host Codex home.
+  --no-bind-pwd     Do not re-expose the current working directory automatically.
+  --help            Show this help.
+
+The default backing store is ~/.codex-bwrap/default/home. The host Codex
+home (CODEX_HOME or ~/.codex) is shared read-write when it exists.
+Network and the Tails proxy environment are preserved. See README.md
+for login and proxy setup. Commands use the outer Bubblewrap sandbox
+by default, with Codex's configured approval policy.
+EOF
+    return
+  fi
   cat <<'EOF'
 Usage:
   copilot-bwrap [wrapper-options] [copilot-args...]
@@ -62,11 +92,10 @@ HOST_UID=$(id -u)
 HOST_GID=$(id -g)
 HOST_SHELL=${SHELL:-/bin/bash}
 HOST_PWD=$(pwd -P)
-COPILOT_BIN=${COPILOT_BIN:-$(command -v copilot)}
 SANDBOX_HOME=/home/$HOST_USER
-DEFAULT_STATE_DIR=$HOST_HOME/.copilot-bwrap/default
+DEFAULT_STATE_DIR=$HOST_HOME/.$WRAPPER/default
 STATE_DIR=$DEFAULT_STATE_DIR
-USE_HOST_COPILOT=1
+USE_HOST_CLI_HOME=1
 USE_HOST_KEYRING_TOKEN=0
 ALLOW_X11=0
 ALLOW_DETACH=0
@@ -81,7 +110,7 @@ declare -a CLI_RO_BINDS=()
 declare -a CLI_HIDE_PATHS=()
 declare -a TAILS_PERSISTENCE_MOUNTS=()
 declare -a TAILS_HIDDEN_ROOTS=()
-declare -a COPILOT_ARGS=()
+declare -a CLI_ARGS=()
 declare -a BWRAP_ARGS=()
 declare -a EXTRA_DIRS=()
 
@@ -111,6 +140,7 @@ while (($#)); do
       shift
       ;;
     --host-keyring-token)
+      [[ $CLI == copilot ]] || { echo "$WRAPPER: --host-keyring-token is only supported by copilot-bwrap" >&2; exit 2; }
       USE_HOST_KEYRING_TOKEN=1
       shift
       ;;
@@ -119,8 +149,8 @@ while (($#)); do
       STATE_DIR=$2
       shift 2
       ;;
-    --no-host-copilot)
-      USE_HOST_COPILOT=0
+    "--no-host-$CLI")
+      USE_HOST_CLI_HOME=0
       shift
       ;;
     --no-bind-pwd)
@@ -133,24 +163,40 @@ while (($#)); do
       ;;
     --)
       shift
-      COPILOT_ARGS=("$@")
+      CLI_ARGS=("$@")
       break
       ;;
     *)
-      COPILOT_ARGS=("$@")
+      CLI_ARGS=("$@")
       break
       ;;
   esac
 done
 
-if [[ -z $COPILOT_BIN || ! -x $COPILOT_BIN ]]; then
-  echo "copilot executable not found" >&2
+if [[ $CLI == codex ]]; then
+  CLI_BIN=${CODEX_BIN:-$(command -v codex || :)}
+  HOST_CLI_HOME=${CODEX_HOME:-$HOST_HOME/.codex}
+else
+  CLI_BIN=${COPILOT_BIN:-$(command -v copilot || :)}
+  HOST_CLI_HOME=$HOST_HOME/.copilot
+fi
+
+if [[ -z $CLI_BIN || ! -x $CLI_BIN || -d $CLI_BIN ]]; then
+  echo "$WRAPPER: $CLI executable not found" >&2
   exit 1
 fi
 
 if [[ $STATE_DIR != /* ]]; then
   echo "--state-dir must be an absolute path" >&2
   exit 2
+fi
+
+if (( USE_HOST_CLI_HOME )) && [[ $HOST_CLI_HOME != /* ]]; then
+  echo "$WRAPPER: CODEX_HOME must be an absolute path" >&2
+  exit 2
+fi
+if [[ $CLI == codex && $HOST_CLI_HOME == /* ]]; then
+  HOST_CLI_HOME=$(realpath -m -- "$HOST_CLI_HOME")
 fi
 
 HOST_SANDBOX_HOME=$STATE_DIR/home
@@ -163,7 +209,9 @@ install -d -m 700 \
   "$HOST_SANDBOX_HOME/.local/state" \
   "$HOST_SANDBOX_HOME/bin"
 
-if (( ! USE_HOST_COPILOT )) || [[ ! -d $HOST_HOME/.copilot ]]; then
+if [[ $CLI == codex ]]; then
+  install -d -m 700 "$HOST_SANDBOX_HOME/.codex"
+elif (( ! USE_HOST_CLI_HOME )) || [[ ! -d $HOST_CLI_HOME ]]; then
   install -d -m 700 "$HOST_SANDBOX_HOME/.copilot/logs"
 fi
 
@@ -274,8 +322,8 @@ lookup_host_keyring_token() {
 ensure_secret_env_var() {
   local i arg vars
 
-  for ((i = 0; i < ${#COPILOT_ARGS[@]}; i++)); do
-    arg=${COPILOT_ARGS[i]}
+  for ((i = 0; i < ${#CLI_ARGS[@]}; i++)); do
+    arg=${CLI_ARGS[i]}
     case "$arg" in
       --secret-env-vars=*)
         vars=${arg#--secret-env-vars=}
@@ -284,27 +332,27 @@ ensure_secret_env_var() {
             return 0
             ;;
         esac
-        COPILOT_ARGS[i]="--secret-env-vars=$vars,COPILOT_GITHUB_TOKEN"
+        CLI_ARGS[i]="--secret-env-vars=$vars,COPILOT_GITHUB_TOKEN"
         return 0
         ;;
       --secret-env-vars)
-        if (( i + 1 < ${#COPILOT_ARGS[@]} )) && [[ ${COPILOT_ARGS[i + 1]} != --* ]]; then
-          vars=${COPILOT_ARGS[i + 1]}
+        if (( i + 1 < ${#CLI_ARGS[@]} )) && [[ ${CLI_ARGS[i + 1]} != --* ]]; then
+          vars=${CLI_ARGS[i + 1]}
           case ",$vars," in
             *,COPILOT_GITHUB_TOKEN,*)
               return 0
               ;;
           esac
-          COPILOT_ARGS[i + 1]="$vars,COPILOT_GITHUB_TOKEN"
+          CLI_ARGS[i + 1]="$vars,COPILOT_GITHUB_TOKEN"
           return 0
         fi
-        COPILOT_ARGS=("${COPILOT_ARGS[@]:0:i+1}" "COPILOT_GITHUB_TOKEN" "${COPILOT_ARGS[@]:i+1}")
+        CLI_ARGS=("${CLI_ARGS[@]:0:i+1}" "COPILOT_GITHUB_TOKEN" "${CLI_ARGS[@]:i+1}")
         return 0
         ;;
     esac
   done
 
-  COPILOT_ARGS=(--secret-env-vars=COPILOT_GITHUB_TOKEN "${COPILOT_ARGS[@]}")
+  CLI_ARGS=(--secret-env-vars=COPILOT_GITHUB_TOKEN "${CLI_ARGS[@]}")
 }
 
 if (( USE_HOST_KEYRING_TOKEN )) && [[ -z ${COPILOT_GITHUB_TOKEN-}${GH_TOKEN-}${GITHUB_TOKEN-} ]]; then
@@ -315,12 +363,12 @@ fi
 
 configure_x11_access() {
   [[ -n ${DISPLAY-} ]] || {
-    echo "copilot-bwrap: --allow-x11 requires DISPLAY to be set on the host" >&2
+    echo "$WRAPPER: --allow-x11 requires DISPLAY to be set on the host" >&2
     exit 1
   }
 
   [[ -d /tmp/.X11-unix ]] || {
-    echo "copilot-bwrap: --allow-x11 requires /tmp/.X11-unix on the host" >&2
+    echo "$WRAPPER: --allow-x11 requires /tmp/.X11-unix on the host" >&2
     exit 1
   }
 
@@ -391,6 +439,11 @@ pwd_is_safe_for_auto_bind() {
   for hidden in "${CLI_HIDE_PATHS[@]}"; do
     paths_overlap "$path" "$hidden" && return 1
   done
+
+  if [[ $CLI == codex ]] && (( ! USE_HOST_CLI_HOME )); then
+    paths_overlap "$path" "$HOST_CLI_HOME" && return 1
+    paths_overlap "$path" "$HOST_HOME/.codex" && return 1
+  fi
 
   for hidden in "${TAILS_HIDDEN_ROOTS[@]}"; do
     path_is_within "$path" "$hidden" && return 1
@@ -507,6 +560,11 @@ for i in "${!CLI_HIDE_PATHS[@]}"; do
   [[ $path == /* ]] || { echo "hide path must be absolute: $path" >&2; exit 2; }
   CLI_HIDE_PATHS[i]=$(realpath -m -- "$path")
   add_hide_path "${CLI_HIDE_PATHS[i]}"
+  if [[ $CLI == codex ]] &&
+      { paths_overlap "${CLI_HIDE_PATHS[i]}" "$HOST_CLI_HOME" ||
+        paths_overlap "${CLI_HIDE_PATHS[i]}" "$SANDBOX_HOME/.codex"; }; then
+    USE_HOST_CLI_HOME=0
+  fi
 done
 
 for path in "${CLI_RO_BINDS[@]}"; do
@@ -523,14 +581,27 @@ if ((BIND_PWD)) && pwd_is_safe_for_auto_bind "$HOST_PWD"; then
     ensure_destination_parent "$HOST_PWD"
   fi
 elif ((BIND_PWD)); then
-  printf 'copilot-bwrap: refusing to auto-bind unsafe cwd %s; use --rw-bind/--ro-bind explicitly if intended\n' "$HOST_PWD" >&2
+  printf '%s: refusing to auto-bind unsafe cwd %s; use --rw-bind/--ro-bind explicitly if intended\n' "$WRAPPER" "$HOST_PWD" >&2
 fi
 
-if (( USE_HOST_COPILOT )) && [[ -d $HOST_HOME/.copilot ]]; then
-  add_rw_bind "$HOST_HOME/.copilot"
+if [[ $CLI == copilot ]]; then
+  if (( USE_HOST_CLI_HOME )) && [[ -d $HOST_CLI_HOME ]]; then
+    add_rw_bind "$HOST_CLI_HOME"
+  fi
+  add_ro_bind "$CLI_BIN"
+else
+  # The native standalone installer puts support binaries and resources next
+  # to the resolved executable. Mount just that release, even in private mode.
+  CLI_BIN=$(realpath -e -- "$CLI_BIN")
+  CODEX_RELEASE=$(dirname "$(dirname "$CLI_BIN")")
+  SANDBOX_CODEX_BIN=/tmp/codex-bwrap/bin/codex
+  if [[ $CLI_BIN == "$CODEX_RELEASE/bin/codex" && -f $CODEX_RELEASE/codex-package.json ]]; then
+    CODEX_INSTALL_BIND=(--ro-bind "$CODEX_RELEASE" /tmp/codex-bwrap)
+  else
+    CODEX_INSTALL_BIND=(--ro-bind "$CLI_BIN" "$SANDBOX_CODEX_BIN")
+  fi
+  CLI_BIN=$SANDBOX_CODEX_BIN
 fi
-
-add_ro_bind "$COPILOT_BIN"
 
 add_ro_bind "$HOST_HOME/.proxychains/proxychains.conf"
 add_ro_bind "$HOST_HOME/.torsocks.conf"
@@ -549,7 +620,7 @@ BWRAP_ARGS+=(
   --assert-userns-disabled
   --uid "$HOST_UID"
   --gid "$HOST_GID"
-  --hostname copilot-sandbox
+  --hostname "$CLI-sandbox"
   --clearenv
   --ro-bind / /
   --proc /proc
@@ -569,6 +640,13 @@ BWRAP_ARGS+=(
   --bind "$HOST_SANDBOX_HOME" "$SANDBOX_HOME"
   --tmpfs /tmp
 )
+
+if [[ $CLI == codex ]]; then
+  BWRAP_ARGS+=("${CODEX_INSTALL_BIND[@]}")
+  if (( USE_HOST_CLI_HOME )) && [[ -d $HOST_CLI_HOME ]]; then
+    BWRAP_ARGS+=(--bind "$HOST_CLI_HOME" "$SANDBOX_HOME/.codex")
+  fi
+fi
 
 BWRAP_ARGS+=(--dir /tmp/runtime-"$HOST_UID" --chmod 700 /tmp/runtime-"$HOST_UID")
 
@@ -609,14 +687,26 @@ BWRAP_ARGS+=(
   --setenv TMPDIR /tmp
 )
 
+if [[ $CLI == codex ]]; then
+  BWRAP_ARGS+=(--setenv CODEX_HOME "$SANDBOX_HOME/.codex")
+fi
+
 for name in COLORTERM LD_PRELOAD \
    PROXYCHAINS_CONF_FILE PROXYCHAINS_QUIET_MODE TORSOCKS_CONF_FILE \
    http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy NO_PROXY no_proxy \
-   COPILOT_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN SSL_CERT_FILE SSL_CERT_DIR; do
+   SSL_CERT_FILE SSL_CERT_DIR; do
   if [[ -n ${!name-} ]]; then
     BWRAP_ARGS+=(--setenv "$name" "${!name}")
   fi
 done
+
+if [[ $CLI == copilot ]]; then
+  for name in COPILOT_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN; do
+    if [[ -n ${!name-} ]]; then
+      BWRAP_ARGS+=(--setenv "$name" "${!name}")
+    fi
+  done
+fi
 
 if (( ALLOW_X11 )); then
   BWRAP_ARGS+=(--setenv DISPLAY "$DISPLAY")
@@ -632,5 +722,11 @@ if (( ! AUTO_BIND_PWD )) && ! path_is_explicitly_exposed "$HOST_PWD" &&
   SANDBOX_CWD=/
 fi
 
-BWRAP_ARGS+=(--chdir "$SANDBOX_CWD" -- "$COPILOT_BIN")
-exec bwrap "${BWRAP_ARGS[@]}" "${COPILOT_ARGS[@]}"
+if [[ $CLI == codex ]]; then
+  # The outer wrapper disables nested user namespaces. Keep Codex's
+  # approval policy and let explicit CLI sandbox options override this.
+  CLI_ARGS=(-c 'sandbox_mode="danger-full-access"' "${CLI_ARGS[@]}")
+fi
+
+BWRAP_ARGS+=(--chdir "$SANDBOX_CWD" -- "$CLI_BIN")
+exec bwrap "${BWRAP_ARGS[@]}" "${CLI_ARGS[@]}"
