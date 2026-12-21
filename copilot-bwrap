@@ -71,6 +71,7 @@ USE_HOST_KEYRING_TOKEN=0
 ALLOW_X11=0
 ALLOW_DETACH=0
 BIND_PWD=1
+AUTO_BIND_PWD=0
 
 declare -a RW_BINDS=()
 declare -a RO_BINDS=()
@@ -341,7 +342,11 @@ fi
 path_is_within() {
   local path=$1
   local root=$2
-  [[ $path == "$root" || $path == "$root/"* ]]
+  [[ $root == / || $path == "$root" || $path == "$root/"* ]]
+}
+
+paths_overlap() {
+  path_is_within "$1" "$2" || path_is_within "$2" "$1"
 }
 
 path_is_hidden_by_default() {
@@ -379,8 +384,15 @@ pwd_is_safe_for_auto_bind() {
   local path=$1
   local hidden
 
+  # A recursive bind of an ancestor would bring its masked mounts back.
+  for hidden in "$HOST_HOME" /live /run/user/"$HOST_UID" /mnt /media /run/nosymfollow /tmp /var/tmp "${TAILS_HIDDEN_ROOTS[@]}"; do
+    path_is_within "$hidden" "$path" && return 1
+  done
+  for hidden in "${CLI_HIDE_PATHS[@]}"; do
+    paths_overlap "$path" "$hidden" && return 1
+  done
+
   for hidden in "${TAILS_HIDDEN_ROOTS[@]}"; do
-    [[ -n $hidden ]] || continue
     path_is_within "$path" "$hidden" && return 1
   done
 
@@ -391,9 +403,6 @@ pwd_is_safe_for_auto_bind() {
     /run/nosymfollow|/run/nosymfollow/*)
       return 1
       ;;
-    "$HOST_HOME"|/live|/mnt|/media)
-      return 1
-      ;;
   esac
 
   for hidden in "${TAILS_PERSISTENCE_MOUNTS[@]}"; do
@@ -401,7 +410,7 @@ pwd_is_safe_for_auto_bind() {
     if path_is_within "$hidden" "$HOST_HOME" || path_is_within "$hidden" /live || path_is_within "$hidden" /mnt || path_is_within "$hidden" /media; then
       continue
     fi
-    path_is_within "$path" "$hidden" && return 1
+    paths_overlap "$path" "$hidden" && return 1
   done
 
   return 0
@@ -493,8 +502,11 @@ while IFS= read -r path; do
   fi
 done < <(collect_tails_persistence_mounts)
 
-for path in "${CLI_HIDE_PATHS[@]}"; do
-  add_hide_path "$path"
+for i in "${!CLI_HIDE_PATHS[@]}"; do
+  path=${CLI_HIDE_PATHS[i]}
+  [[ $path == /* ]] || { echo "hide path must be absolute: $path" >&2; exit 2; }
+  CLI_HIDE_PATHS[i]=$(realpath -m -- "$path")
+  add_hide_path "${CLI_HIDE_PATHS[i]}"
 done
 
 for path in "${CLI_RO_BINDS[@]}"; do
@@ -506,8 +518,11 @@ for path in "${CLI_RW_BINDS[@]}"; do
 done
 
 if ((BIND_PWD)) && pwd_is_safe_for_auto_bind "$HOST_PWD"; then
-  add_rw_bind "$HOST_PWD"
-elif ((BIND_PWD)) && path_is_under_hidden_path "$HOST_PWD"; then
+  if [[ -z ${seen_rw["$HOST_PWD"]+x} ]]; then
+    AUTO_BIND_PWD=1
+    ensure_destination_parent "$HOST_PWD"
+  fi
+elif ((BIND_PWD)); then
   printf 'copilot-bwrap: refusing to auto-bind unsafe cwd %s; use --rw-bind/--ro-bind explicitly if intended\n' "$HOST_PWD" >&2
 fi
 
@@ -565,6 +580,10 @@ for dir in "${EXTRA_DIRS[@]}"; do
   BWRAP_ARGS+=(--dir "$dir")
 done
 
+if (( AUTO_BIND_PWD )); then
+  BWRAP_ARGS+=(--bind "$HOST_PWD" "$HOST_PWD")
+fi
+
 for path in "${RO_BINDS[@]}"; do
   BWRAP_ARGS+=(--ro-bind "$path" "$path")
 done
@@ -607,7 +626,9 @@ if (( ALLOW_X11 )); then
 fi
 
 SANDBOX_CWD=$HOST_PWD
-if path_is_under_hidden_path "$HOST_PWD" && ! path_is_explicitly_exposed "$HOST_PWD"; then
+if (( ! AUTO_BIND_PWD )) && ! path_is_explicitly_exposed "$HOST_PWD" &&
+    { path_is_under_hidden_path "$HOST_PWD" ||
+      path_is_within "$HOST_PWD" /tmp || path_is_within "$HOST_PWD" /var/tmp; }; then
   SANDBOX_CWD=/
 fi
 
